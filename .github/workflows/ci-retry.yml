@@ -20,7 +20,6 @@ on:
       - "Linux (Vulkan)"
       - "Windows (Vulkan)"
       - "Release"
-      - "ZZ ci-retry scratch test"  # TEMP: listener validation only; removed in cleanup
     types:
       - completed
     branches:
