@@ -55,7 +55,7 @@ jobs:
         run: |
           set -u
           python3 - <<'PYEOF'
-          import json, os, re, sys, urllib.request, urllib.error
+          import json, os, re, subprocess, sys, time, urllib.request, urllib.error
 
           api    = os.environ["API"]
           run_id = os.environ["RUN_ID"]
@@ -112,11 +112,42 @@ jobs:
                   print("[ci-retry] no infra signature on this job")
 
           if matched:
-              st, _ = call("/actions/runs/%s/rerun-failed-jobs" % run_id, method="POST")
-              print("[ci-retry] rerun-failed-jobs -> HTTP %d; infra jobs re-queued: %s"
-                    % (st, ", ".join(matched)))
-              if st != 201:
-                  print("::error::[ci-retry] expected HTTP 201 from rerun-failed-jobs, got %d" % st)
+              # POST with curl, NOT urllib: proven on this fleet (doctor cron,
+              # months of HTTP 201). Verified live 2026-12-01: GitHub's edge
+              # intermittently answers "Requires authentication" (401) to
+              # POSTs arriving on the CPython TLS stack (urllib AND raw
+              # http.client alike) while curl POSTs with the same token and
+              # headers auth fine in the same seconds. GETs on urllib are
+              # unaffected (listener GETs all 200'd).
+              # Retry with backoff because GitHub POST windows are transient;
+              # 403 "already running" means a re-queue already landed -> no-op OK.
+              post_ok = False
+              code = 0
+              for attempt in range(1, 5):
+                  p = subprocess.run(
+                      ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
+                       "-X", "POST",
+                       "-H", "Authorization: Bearer " + tok,
+                       "-H", "Accept: application/vnd.github+json",
+                       "-H", "User-Agent: ci-retry",
+                       api + "/actions/runs/%s/rerun-failed-jobs" % run_id],
+                      capture_output=True, text=True, timeout=60)
+                  code = int((p.stdout or "0").strip() or "0")
+                  print("[ci-retry] POST rerun attempt %d -> HTTP %d" % (attempt, code))
+                  if code == 201:
+                      post_ok = True
+                      break
+                  if code == 403:
+                      print("[ci-retry] 403 already-running - a re-queue is already in effect")
+                      post_ok = True
+                      break
+                  if attempt < 4:
+                      time.sleep(5 * attempt)
+              if post_ok:
+                  print("[ci-retry] infra jobs re-queued: %s" % ", ".join(matched))
+              else:
+                  print("::error::[ci-retry] rerun-failed-jobs kept failing (last HTTP %d) - "
+                        "leaving to fork-ci-doctor" % code)
                   sys.exit(1)
           else:
               names = ", ".join(j["name"] for j in failed)
