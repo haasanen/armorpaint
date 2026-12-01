@@ -96,7 +96,10 @@ jobs:
           matched = []
           for j in failed:
               st, ann = call("/check-runs/%s/annotations?per_page=100" % j["id"])
-              msgs = [a.get("message", "") for a in ann.get("annotations", [])] if st == 200 else []
+              # this legacy endpoint returns a BARE JSON ARRAY, not a wrapper
+              # object (verified live 2026-12-01: .get on a list AttributeError'd)
+              anns = ann if isinstance(ann, list) else ann.get("annotations", [])
+              msgs = [a.get("message", "") for a in anns] if st == 200 else []
               print("[ci-retry] failed job '%s' (id %d): annotations HTTP %d, %d entries"
                     % (j["name"], j["id"], st, len(msgs)))
               for m in msgs:
