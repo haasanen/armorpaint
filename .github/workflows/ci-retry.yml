@@ -1,0 +1,121 @@
+name: CI Retry (infra flakes)
+
+# 2026-12-01: the macOS (Metal) lane died without a single step running
+# (run 46443606606, annotation: "The job was not acquired by Runner of type
+# hosted even after multiple attempts" + macOS arm64 capacity notice). The
+# content was fine - a plain rerun went green in 73 s - but the re-queue only
+# happened the NEXT morning via the fork-ci-doctor cron, leaving main red for
+# ~24 h. This listener closes that window: when a build workflow fails on
+# main, read the failed jobs' annotations and re-queue IMMEDIATELY, but only
+# for known runner-infra signatures. Real code failures stay RED untouched,
+# for fork-ci-doctor / a human to triage.
+#
+# Actions-only fix (this fork's policy: zero code delta) - and it uses no
+# third-party actions at all: one bash/python step calling the REST API.
+
+on:
+  workflow_run:
+    workflows:
+      - "macOS (Metal)"
+      - "Linux (Vulkan)"
+      - "Windows (Vulkan)"
+      - "Release"
+      - "ZZ ci-retry scratch test"  # TEMP: listener validation only; removed in cleanup
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  # POST .../rerun-failed-jobs requires actions:write (contents:write does NOT suffice)
+  actions: write
+
+concurrency:
+  group: ci-retry-${{ github.event.workflow_run.id }}-a${{ github.event.workflow_run.run_attempt }}
+  cancel-in-progress: false
+
+jobs:
+  rerun-infra-flakes:
+    # - only 'failure': a manual cancel stays terminal (a 'cancelled' listener
+    #   would resurrect cancelled runs forever).
+    # - only attempt 1: we re-queue a failing run exactly ONCE. If attempt 2
+    #   fails again the run stays RED and fork-ci-doctor triages it. The
+    #   capacity flakes observed here recover on attempt 2 (run 46443606606).
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 2
+    runs-on: ubuntu-latest
+    steps:
+      - name: Classify failed jobs and re-queue infra flakes
+        env:
+          # The implicit GITHUB_TOKEN can be EMPTY inside run steps; map it
+          # explicitly (fleet-verified pitfall).
+          RUNNER_TOKEN: ${{ github.token }}
+          API: https://api.github.com/repos/${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WF_NAME: ${{ github.event.workflow_run.name }}
+        run: |
+          set -u
+          python3 - <<'PYEOF'
+          import json, os, re, sys, urllib.request, urllib.error
+
+          api    = os.environ["API"]
+          run_id = os.environ["RUN_ID"]
+          wf     = os.environ["WF_NAME"]
+          tok    = os.environ["RUNNER_TOKEN"]
+
+          # Known runner-infra signatures (from check-run annotations).
+          # Anything else is a real build failure -> leave RED, no rerun.
+          INFRA = re.compile(
+              r"not acquired by Runner"                       # hosted capacity wait failed
+              r"|lost communication with the server",         # hosted runner comm-loss
+              re.I)
+
+          def call(path, method="GET"):
+              req = urllib.request.Request(
+                  api + path, method=method,
+                  headers={"Authorization": "***" + tok,
+                           "Accept": "application/vnd.github+json",
+                           "User-Agent": "ci-retry"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      body = r.read().decode()
+                      return r.status, (json.loads(body) if body else {})
+              except urllib.error.HTTPError as e:
+                  return e.code, {}
+
+          st, data = call("/actions/runs/%s/jobs?per_page=100" % run_id)
+          print("[ci-retry] '%s' run %s: jobs API HTTP %d" % (wf, run_id, st))
+          if st != 200:
+              print("::error::[ci-retry] cannot read jobs (HTTP %d) - leaving to fork-ci-doctor" % st)
+              sys.exit(1)
+
+          failed = [j for j in data.get("jobs", []) if j.get("conclusion") == "failure"]
+          if not failed:
+              print("[ci-retry] no failed job visible in latest attempt - nothing to do")
+              sys.exit(0)
+
+          matched = []
+          for j in failed:
+              st, ann = call("/check-runs/%s/annotations?per_page=100" % j["id"])
+              msgs = [a.get("message", "") for a in ann.get("annotations", [])] if st == 200 else []
+              print("[ci-retry] failed job '%s' (id %d): annotations HTTP %d, %d entries"
+                    % (j["name"], j["id"], st, len(msgs)))
+              for m in msgs:
+                  print("  annotation: " + " ".join(m.split())[:300])
+              if any(INFRA.search(m) for m in msgs):
+                  matched.append(j["name"])
+              elif st != 200:
+                  print("[ci-retry] !! annotations unreadable (HTTP %d) - NOT treating as infra" % st)
+              else:
+                  print("[ci-retry] no infra signature on this job")
+
+          if matched:
+              st, _ = call("/actions/runs/%s/rerun-failed-jobs" % run_id, method="POST")
+              print("[ci-retry] rerun-failed-jobs -> HTTP %d; infra jobs re-queued: %s"
+                    % (st, ", ".join(matched)))
+              if st != 201:
+                  print("::error::[ci-retry] expected HTTP 201 from rerun-failed-jobs, got %d" % st)
+                  sys.exit(1)
+          else:
+              names = ", ".join(j["name"] for j in failed)
+              print("[ci-retry] '%s' failed for real - staying RED for fork-ci-doctor" % names)
+          PYEOF
