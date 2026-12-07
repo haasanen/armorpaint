@@ -15,8 +15,9 @@ i32       _layers_base_color;
 f32       _layers_occlusion;
 f32       _layers_roughness;
 f32       _layers_metallic;
+bool      _layers_base_only;
 
-static void util_layer_draw_preview(slot_layer_t *l, gpu_texture_t *target) {
+static void ops_layer_draw_preview(slot_layer_t *l, gpu_texture_t *target) {
 	paint_tex_t type = tab_layers_preview_tex;
 	if (slot_layer_is_mask(l) || (type == PAINT_TEX_NORMAL && l->texpaint_nor == NULL) || (type >= PAINT_TEX_OCCLUSION && l->texpaint_pack == NULL)) {
 		type = PAINT_TEX_BASE;
@@ -46,7 +47,7 @@ static void util_layer_draw_preview(slot_layer_t *l, gpu_texture_t *target) {
 	draw_end();
 }
 
-void util_layer_update_preview() {
+void ops_layer_update_preview() {
 	if (g_context->layers_preview_dirty) {
 		g_context->layers_preview_dirty = false;
 		g_context->layer_preview_dirty  = false;
@@ -63,7 +64,7 @@ void util_layer_update_preview() {
 				continue;
 			}
 
-			util_layer_draw_preview(l, target);
+			ops_layer_draw_preview(l, target);
 		}
 		ui_dock_redraw(TAB_AREA_SIDEBAR0);
 	}
@@ -75,7 +76,7 @@ void util_layer_update_preview() {
 		slot_layer_t  *l      = g_context->layer;
 		gpu_texture_t *target = l->texpaint_preview;
 		if (target != NULL) {
-			util_layer_draw_preview(l, target);
+			ops_layer_draw_preview(l, target);
 			ui_dock_redraw(TAB_AREA_SIDEBAR0);
 		}
 	}
@@ -290,7 +291,7 @@ void layers_commands_merge_pack(gpu_pipeline_t *pipe, gpu_texture_t *i0, gpu_tex
 static void layers_enable_translucency_on_next_frame(void *_) {
 	make_material_parse_mesh_material();
 	make_material_parse_paint_material(false);
-	util_render_make_material_preview();
+	ops_render_make_material_preview();
 }
 
 // The bottom layer alpha is the surface opacity - once something can lower it, meshes turn see-through and stay so
@@ -487,7 +488,7 @@ void layers_update_path_layers() {
 	for (i32 i = 0; i < g_project->_->layers->length; ++i) {
 		slot_layer_t *l = g_project->_->layers->buffer[i];
 		if (slot_layer_is_path(l) && l->path_material == g_context->material) {
-			util_layer_repaint_path(l);
+			ops_layer_repaint_path(l);
 		}
 	}
 }
@@ -672,14 +673,14 @@ void layers_set_object_mask() {
 		bool is_atlas  = atlas_mask > g_project->_->paint_objects->length;
 		if (g_project->_->paint_objects->length > 1 && (g_context->merged_object == NULL || is_atlas || g_context->merged_object_is_atlas)) {
 			mesh_object_t_array_t *visibles = is_atlas ? project_get_atlas_objects(atlas_mask) : NULL;
-			util_mesh_merge(visibles);
+			ops_mesh_merge(visibles);
 		}
 		context_select_paint_object(context_main_object());
 		if (g_context->merged_object != NULL) {
 			g_context->merged_object->base->visible = true;
 		}
 	}
-	util_uv_dilatemap_cached = false;
+	ops_uv_dilatemap_cached = false;
 }
 
 void tab_layers_apply_filter(i32 filter) {
@@ -699,13 +700,13 @@ void tab_layers_apply_filter(i32 filter) {
 		p->base->visible = filter == 0 || (filter_name != NULL && string_equals(p->base->name, filter_name)) || project_is_atlas_object(p);
 	}
 	if (filter == 0 && g_context->merged_object_is_atlas) {
-		util_mesh_merge(NULL);
+		ops_mesh_merge(NULL);
 	}
-	else if (filter > g_project->_->paint_objects->length || util_mesh_udim_active()) {
-		util_mesh_merge(util_mesh_get_visible());
+	else if (filter > g_project->_->paint_objects->length || ops_mesh_udim_active()) {
+		ops_mesh_merge(ops_mesh_get_visible());
 	}
 	layers_set_object_mask();
-	util_uv_uvmap_cached       = false;
+	ops_uv_uvmap_cached        = false;
 	g_context->ddirty          = 2;
 	render_path_raytrace_ready = false;
 }
@@ -923,7 +924,7 @@ void layers_create_filter_on_next_frame(void *_) {
 	}
 
 	layers_update_fill_layer(true);
-	util_render_make_material_preview();
+	ops_render_make_material_preview();
 }
 
 void layers_create_filter() {
@@ -952,29 +953,83 @@ void layers_create_image_layer(asset_t *asset) {
 	g_context->layer_preview_dirty = true;
 }
 
+static void layers_clip_to_paint_object(slot_layer_t *l) {
+	gpu_texture_t *current = _draw_current;
+	bool           in_use  = gpu_in_use;
+	if (in_use)
+		draw_end();
+
+	ops_uv_dilatemap_cached = false;
+	ops_uv_cache_dilate_map();
+
+	layers_make_temp_img();
+	draw_begin(layers_temp_image, false, 0);
+	draw_set_pipeline(base_bits == TEXTURE_BITS_BITS8 ? pipes_copy : pipes_copy64);
+	draw_image(l->texpaint, 0, 0);
+	draw_set_pipeline(NULL);
+	draw_end();
+
+	_gpu_begin(l->texpaint, NULL, NULL, GPU_CLEAR_NONE, 0, 0.0);
+	gpu_set_pipeline(pipes_apply_mask);
+	gpu_set_texture(pipes_tex0_mask, layers_temp_image);
+	gpu_set_texture(pipes_texa_mask, ops_uv_dilatemap);
+	gpu_set_float(pipes_opac_apply_mask, 1.0);
+	gpu_set_vertex_buffer(const_data_screen_aligned_vb);
+	gpu_set_index_buffer(const_data_screen_aligned_ib);
+	gpu_draw();
+	gpu_end();
+
+	render_path_paint_dilate(true, false);
+
+	if (in_use)
+		draw_begin(current, false, 0);
+}
+
 void layers_create_color_layer_on_next_frame(void *_) {
 	slot_layer_t *l = layers_new_layer(false, _layers_position, NULL);
 	if (l == NULL) {
 		return;
 	}
 	history_new_layer();
-	l->uv_type = UV_TYPE_UVMAP;
+	l->uv_type      = UV_TYPE_UVMAP;
+	bool parse_mesh = false;
 	if (_layers_object_mask >= 0 && _layers_object_mask != l->object_mask) {
 		l->object_mask = _layers_object_mask;
 		layers_set_object_mask();
+		parse_mesh = true;
+	}
+	if (_layers_base_only) {
+		l->paint_base         = true;
+		l->paint_opac         = false;
+		l->paint_occ          = false;
+		l->paint_rough        = false;
+		l->paint_met          = false;
+		l->paint_nor          = false;
+		l->paint_nor_blend    = false;
+		l->paint_height       = false;
+		l->paint_height_blend = false;
+		l->paint_emis         = false;
+		l->paint_subs         = false;
+		parse_mesh            = true;
+	}
+	if (parse_mesh) {
 		make_material_parse_mesh_material();
 	}
 	slot_layer_clear(l, _layers_base_color, NULL, _layers_occlusion, _layers_roughness, _layers_metallic);
+	if (g_context->layer == l && context_object_mask_used()) {
+		layers_clip_to_paint_object(l);
+	}
 }
 
 // object_mask -1 keeps the layer filter
-void layers_create_color_layer(i32 base_color, f32 occlusion, f32 roughness, f32 metallic, i32 position, i32 object_mask) {
+void layers_create_color_layer(i32 base_color, f32 occlusion, f32 roughness, f32 metallic, i32 position, i32 object_mask, bool base_only) {
 	_layers_base_color  = base_color;
 	_layers_occlusion   = occlusion;
 	_layers_roughness   = roughness;
 	_layers_metallic    = metallic;
 	_layers_position    = position;
 	_layers_object_mask = object_mask;
+	_layers_base_only   = base_only;
 
 	sys_notify_on_next_frame(&layers_create_color_layer_on_next_frame, NULL);
 }
@@ -1333,7 +1388,7 @@ static gpu_texture_t *_layers_udim_target(gpu_texture_t **t, gpu_texture_t *like
 
 static gpu_texture_t *_layers_udim_copy(gpu_texture_t **target, gpu_texture_t *src, i32 slot, bool to_tile) {
 	gpu_texture_t *dst    = _layers_udim_target(target, src);
-	i32            stride = util_mesh_atlas_stride();
+	i32            stride = ops_mesh_atlas_stride();
 	f32            cx     = (slot % stride) / (f32)stride;
 	f32            cy     = (slot / stride) / (f32)stride;
 	draw_begin(dst, true, 0x00000000);
@@ -1365,11 +1420,11 @@ slot_layer_t *layers_udim_remap(slot_layer_t *l, gpu_texture_t **mask, i32 slot,
 // Atlas slot of a layer assigned to a single udim tile object, -1 otherwise
 i32 layers_udim_tile_slot(slot_layer_t *l) {
 	i32 mask = slot_layer_get_object_mask(l);
-	if (!util_mesh_udim_active() || l->uv_map == 1 || mask <= 0 || mask > g_project->_->paint_objects->length) {
+	if (!ops_mesh_udim_active() || l->uv_map == 1 || mask <= 0 || mask > g_project->_->paint_objects->length) {
 		return -1;
 	}
-	i32 tile = util_mesh_udim_tile(g_project->_->paint_objects->buffer[mask - 1]->base->name);
-	return tile < 0 ? -1 : util_mesh_udim_slot(tile);
+	i32 tile = ops_mesh_udim_tile(g_project->_->paint_objects->buffer[mask - 1]->base->name);
+	return tile < 0 ? -1 : ops_mesh_udim_slot(tile);
 }
 
 static gpu_texture_t *layers_move_a    = NULL;
@@ -1539,7 +1594,7 @@ slot_layer_t *layers_flatten(bool height_to_normal, slot_layer_t_array_t *layers
 		}
 	}
 
-	if (util_mesh_udim_active()) {
+	if (ops_mesh_udim_active()) {
 		layers_draw_mesh_materials();
 	}
 
@@ -1595,11 +1650,11 @@ void layers_on_resized_on_next_frame(void *_) {
 
 void layers_on_resized() {
 	sys_notify_on_next_frame(&layers_on_resized_on_next_frame, NULL);
-	util_uv_uvmap              = NULL;
-	util_uv_uvmap_cached       = false;
-	util_uv_trianglemap        = NULL;
-	util_uv_trianglemap_cached = false;
-	util_uv_dilatemap_cached   = false;
+	ops_uv_uvmap               = NULL;
+	ops_uv_uvmap_cached        = false;
+	ops_uv_trianglemap         = NULL;
+	ops_uv_trianglemap_cached  = false;
+	ops_uv_dilatemap_cached    = false;
 	render_path_raytrace_ready = false;
 }
 
@@ -1653,7 +1708,7 @@ void tab_layers_make_mask_preview_rgba32_on_next_frame(void *_) {
 
 void tab_layers_make_mask_preview_rgba32(slot_layer_t *l) {
 	if (g_context->mask_preview_rgba32 == NULL) {
-		g_context->mask_preview_rgba32 = gpu_create_render_target(util_render_layer_preview_size, util_render_layer_preview_size, GPU_TEXTURE_FORMAT_RGBA32);
+		g_context->mask_preview_rgba32 = gpu_create_render_target(ops_render_layer_preview_size, ops_render_layer_preview_size, GPU_TEXTURE_FORMAT_RGBA32);
 	}
 	// Convert from R8 to RGBA32 for tooltip display
 	if (g_context->mask_preview_last != l) {

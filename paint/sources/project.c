@@ -89,21 +89,25 @@ void project_save_as(bool save_and_quit) {
 
 void project_cleanup() {
 	render_path_raytrace_bake_lightmap_cancel();
-	util_mesh_remove_merged();
+	ops_mesh_remove_merged();
 	nodes_mesh_reset();
-	util_path_tool_reset();
+	ops_path_tool_reset();
 	sculpt_reset_objects();
+
+	if (scene_camera != NULL && scene_camera->base->parent != _scene_root) {
+		object_set_parent(scene_camera->base, NULL);
+	}
 
 	if (g_project->_->paint_objects != NULL) {
 		for (i32 i = 0; i < g_project->_->paint_objects->length; ++i) {
 			mesh_object_t *p = g_project->_->paint_objects->buffer[i];
 			object_set_parent(p->base, NULL);
 		}
-		util_mesh_remove_objects(g_project->_->paint_objects, g_context->paint_object);
+		ops_mesh_remove_objects(g_project->_->paint_objects, g_context->paint_object);
 	}
 
 	if (g_context->paint_object != NULL) {
-		util_mesh_delete_data_uncache(g_context->paint_object->data);
+		ops_mesh_delete_data_uncache(g_context->paint_object->data);
 	}
 
 	for (i32 i = 0; i < g_project->_->assets->length; ++i) {
@@ -116,12 +120,12 @@ void project_cleanup() {
 		data_delete_sound(g_project->_->sounds->buffer[i]->file);
 	}
 
-	util_physics_clear();
+	ops_physics_clear();
 }
 
 void project_new_on_next_frame(void *_) {
 	// Once layers and meshes are populated on project open
-	util_render_make_material_preview();
+	ops_render_make_material_preview();
 	g_context->ddirty = 4;
 }
 
@@ -155,7 +159,7 @@ void project_new(bool reset_layers) {
 	bool  no_default = project_default_mesh_list == NULL || g_context->project_type == -1;
 	char *mesh_name  = no_default ? "cube_bevel" : project_default_mesh_list->buffer[g_context->project_type];
 
-	mesh_data_t *md = util_shape_make_data(mesh_name);
+	mesh_data_t *md = ops_shape_make_data(mesh_name);
 	if (md != NULL) {
 		md->name = "Tessellated";
 	}
@@ -272,7 +276,7 @@ void project_set_default_envmap() {
 	g_context->saved_envmap          = NULL;
 	g_context->envmap_loaded         = false;
 	scene_world->_->envmap           = g_context->empty_envmap;
-	scene_world->envmap              = util_render_default_envmap_name;
+	scene_world->envmap              = ops_render_default_envmap_name;
 	g_context->show_envmap           = false;
 	scene_world->_->radiance         = g_context->default_radiance;
 	scene_world->_->radiance_mipmaps = g_context->default_radiance_mipmaps;
@@ -302,7 +306,7 @@ ui_node_link_t *project_create_node_link(ui_node_link_t_array_t *links, i32 from
 }
 
 void project_import_brush_make_brush_preview(void *_) {
-	util_render_make_brush_preview();
+	ops_render_make_brush_preview();
 }
 
 void project_import_brush_on_file_picked(char *path) {
@@ -379,9 +383,9 @@ bool project_reskin_object(mesh_object_t *o, i32 frame) {
 	}
 
 	// Each mesh loops over its own animation length
-	i32 frames     = util_skin_frame_count(md->_->skin_blob);
+	i32 frames     = ops_skin_frame_count(md->_->skin_blob);
 	i32 mesh_frame = frames > 0 ? frame % frames : frame;
-	if (mesh_frame == md->_->skin_frame) {
+	if (mesh_frame == md->_->skin_frame && !md->_->skin_dirty) {
 		md->_->skin_pending = false;
 		return false;
 	}
@@ -397,7 +401,7 @@ bool project_reskin_object(mesh_object_t *o, i32 frame) {
 	vertex_array_t *pos       = mesh_data_get_vertex_array(md, "pos");
 	vertex_array_t *nor       = mesh_data_get_vertex_array(md, "nor");
 	f32             scale_pos = md->scale_pos;
-	if (!util_skin_apply(md->_->skin_blob, mesh_frame, pos->values, nor->values, &md->scale_pos)) {
+	if (!ops_skin_apply_posed(md->_->skin_blob, mesh_frame, md->_->skin_rots, md->_->skin_rot_count, pos->values, nor->values, &md->scale_pos)) {
 		return false;
 	}
 	if (md->scale_pos != scale_pos) {
@@ -406,6 +410,7 @@ bool project_reskin_object(mesh_object_t *o, i32 frame) {
 	}
 
 	md->_->skin_frame = mesh_frame;
+	md->_->skin_dirty = false;
 	mesh_data_build_vertices(md->_->vertex_buffer, md->vertex_arrays);
 	nodes_mesh_source_changed(o);
 	return true;
@@ -443,11 +448,11 @@ void project_reskin_pending() {
 
 void project_reskin_finish() {
 	if (g_context->merged_object != NULL && base_player) {
-		util_mesh_merged_stale = true;
+		ops_mesh_merged_stale = true;
 	}
 	else if (g_context->merged_object != NULL) {
-		if (!util_mesh_merge_refresh()) {
-			util_mesh_merge(NULL);
+		if (!ops_mesh_merge_refresh()) {
+			ops_mesh_merge(NULL);
 		}
 		if (g_context->viewport_mode == VIEWPORT_MODE_PATH_TRACE) {
 			sculpt_bake_to_mesh();
@@ -462,13 +467,13 @@ static mesh_object_t_array_t *project_unwrap_objects = NULL;
 void project_unwrap_mesh_box_draw() {
 	static f32 margin = -1.0;
 	if (margin < 0.0) {
-		margin = util_uv_unwrap_margin * 100.0;
+		margin = ops_uv_unwrap_margin * 100.0;
 	}
 	ui_slider(&margin, tr("Island Margin"), 0.0, 5.0, true, 100.0, true, UI_ALIGN_RIGHT, true);
 
 	static f32 angle = -1.0;
 	if (angle < 0.0) {
-		angle = util_uv_unwrap_angle;
+		angle = ops_uv_unwrap_angle;
 	}
 	ui_slider(&angle, tr("Angle Limit"), 1.0, 180.0, true, 1.0, true, UI_ALIGN_RIGHT, true);
 
@@ -480,7 +485,7 @@ void project_unwrap_mesh_box_draw() {
 	        "270",
 	    },
 	    4);
-	ui_combo(&util_uv_unwrap_rotation, rotation_combo, tr("Rotation"), true, UI_ALIGN_LEFT, false);
+	ui_combo(&ops_uv_unwrap_rotation, rotation_combo, tr("Rotation"), true, UI_ALIGN_LEFT, false);
 
 	ui_row2();
 	if (ui_icon_button(tr("Cancel"), ICON_CLOSE, UI_ALIGN_CENTER)) {
@@ -495,9 +500,9 @@ void project_unwrap_mesh_box_draw() {
 		console_toast(tr("Unwrapping mesh"));
 #endif
 
-		util_uv_unwrap_margin = margin / 100.0;
-		util_uv_unwrap_angle  = angle;
-		util_mesh_uv_unwrap(objects);
+		ops_uv_unwrap_margin = margin / 100.0;
+		ops_uv_unwrap_angle  = angle;
+		ops_mesh_uv_unwrap(objects);
 		if (objects != NULL) {
 			array_delete(objects);
 		}
@@ -550,7 +555,7 @@ void project_reimport_textures() {
 
 void project_reimport_texture_load_on_next_frame(void *_) {
 	make_material_parse_paint_material(true);
-	util_render_make_material_preview();
+	ops_render_make_material_preview();
 	ui_dock_redraw(TAB_AREA_SIDEBAR1);
 }
 
@@ -694,16 +699,15 @@ swatch_color_t *project_clone_swatch(swatch_color_t *swatch) {
 }
 
 void project_set_default_swatches() {
-	// 32-Color Palette by Andrew Kensler
-	// http://eastfarthing.com/blog/2016-05-06-palette/
 	g_project->swatches = any_array_create_from_raw((void *[]){}, 0);
 	i32_array_t *colors = i32_array_create_from_raw(
 	    (i32[]){
-	        0xffffffff, 0xff000000, 0xffd6a090, 0xffa12c32, 0xfffa2f7a, 0xfffb9fda, 0xffe61cf7, 0xff992f7c, 0xff47011f, 0xff051155, 0xff4f02ec,
-	        0xff2d69cb, 0xff00a6ee, 0xff6febff, 0xff08a29a, 0xff2a666a, 0xff063619, 0xff4a4957, 0xff8e7ba4, 0xffb7c0ff, 0xffacbe9c, 0xff827c70,
-	        0xff5a3b1c, 0xffae6507, 0xfff7aa30, 0xfff4ea5c, 0xff9b9500, 0xff566204, 0xff11963b, 0xff51e113, 0xff08fdcc,
+	        0xffffffff, 0xffbebebe, 0xff8c8c8c, 0xff5d5d5d, 0xff333333, 0xff000000, 0xff741e30, 0xffc74b43, 0xffde917b, 0xff9a4727, 0xffe87f25, 0xfffebe92,
+	        0xffb18324, 0xffebc831, 0xffffefb3, 0xff4c7d3e, 0xff96ba4c, 0xffcde6a4, 0xff045c40, 0xff359d55, 0xff96c38c, 0xff04585b, 0xff099b8f, 0xff7bc5b1,
+	        0xff1e5d89, 0xff149fd1, 0xff84cee5, 0xff143678, 0xff3a6cce, 0xff6fa2db, 0xff4a2765, 0xff8957b1, 0xffb68dc3, 0xff7a346b, 0xffd15d9a, 0xfff09fb8,
+	        0xff492015, 0xff8b5333, 0xffab8671, 0xff8a6456, 0xffcf9f7f, 0xfff3d4bf, 0xff745f4a, 0xffb19b77, 0xffdaccb5, 0xff313c47, 0xff647384, 0xff94a0aa,
 	    },
-	    31);
+	    48);
 	for (i32 i = 0; i < colors->length; ++i) {
 		i32 c = colors->buffer[i];
 		any_array_push(g_project->swatches, project_make_swatch(c));
