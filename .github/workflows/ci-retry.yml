@@ -87,7 +87,7 @@ jobs:
               print("::error::[ci-retry] cannot read jobs (HTTP %d) - leaving to fork-ci-doctor" % st)
               sys.exit(1)
 
-          failed = [j for j in data.get("jobs", []) if j.get("conclusion") == "failure"]
+          failed = [j for j in data.get("jobs", []) if j.get("conclusion") in ("failure", "cancelled")]
           if not failed:
               print("[ci-retry] no failed job visible in latest attempt - nothing to do")
               sys.exit(0)
